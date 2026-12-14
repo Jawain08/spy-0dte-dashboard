@@ -13,6 +13,7 @@ Run locally:  streamlit run app.py
 """
 
 import datetime as dt
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -20,6 +21,7 @@ import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
+from dateutil.easter import easter  # ships with pandas — no new requirement
 from plotly.subplots import make_subplots
 from ta.momentum import RSIIndicator
 from ta.trend import SMAIndicator
@@ -72,6 +74,83 @@ CHOP_START = dt.time(11, 30)   # Midday chop zone start (ET)
 CHOP_END = dt.time(13, 30)     # Midday chop zone end (ET)
 MARKET_OPEN = dt.time(9, 30)
 MARKET_CLOSE = dt.time(16, 0)
+EARLY_CLOSE = dt.time(13, 0)   # 1:00 PM ET half-days
+
+
+# ---------------------------------------------------------------------------
+# 0. NYSE TRADING CALENDAR
+# ---------------------------------------------------------------------------
+# Rule-based NYSE holiday / half-day calendar, so the close clock and the
+# final-hour banner know about weekends, holidays and 1 PM early closes
+# without adding a dependency. Covers every *scheduled* closure; one-off
+# closures (e.g. a national day of mourning) aren't predictable by rule.
+def _observed(d: dt.date) -> dt.date:
+    """Saturday holidays move to Friday, Sunday holidays to Monday."""
+    if d.weekday() == 5:
+        return d - dt.timedelta(days=1)
+    if d.weekday() == 6:
+        return d + dt.timedelta(days=1)
+    return d
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> dt.date:
+    """n-th given weekday of a month (weekday: Mon=0 … Sun=6)."""
+    first = dt.date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + dt.timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> dt.date:
+    """Last given weekday of a month."""
+    nxt = dt.date(year + (month == 12), month % 12 + 1, 1)
+    last = nxt - dt.timedelta(days=1)
+    return last - dt.timedelta(days=(last.weekday() - weekday) % 7)
+
+
+@lru_cache(maxsize=None)
+def nyse_holidays(year: int) -> frozenset:
+    """Full-day NYSE market holidays for `year`."""
+    days = set()
+    new_year = dt.date(year, 1, 1)
+    if new_year.weekday() == 6:        # Sunday → Monday Jan 2
+        days.add(dt.date(year, 1, 2))
+    elif new_year.weekday() < 5:       # Saturday: NYSE does NOT close Dec 31
+        days.add(new_year)
+    days.add(_nth_weekday(year, 1, 0, 3))              # MLK Day
+    days.add(_nth_weekday(year, 2, 0, 3))              # Presidents' Day
+    days.add(easter(year) - dt.timedelta(days=2))      # Good Friday
+    days.add(_last_weekday(year, 5, 0))                # Memorial Day
+    if year >= 2022:
+        days.add(_observed(dt.date(year, 6, 19)))      # Juneteenth
+    days.add(_observed(dt.date(year, 7, 4)))           # Independence Day
+    days.add(_nth_weekday(year, 9, 0, 1))              # Labor Day
+    days.add(_nth_weekday(year, 11, 3, 4))             # Thanksgiving
+    days.add(_observed(dt.date(year, 12, 25)))         # Christmas
+    return frozenset(days)
+
+
+def is_trading_day(d: dt.date) -> bool:
+    return d.weekday() < 5 and d not in nyse_holidays(d.year)
+
+
+def is_early_close(d: dt.date) -> bool:
+    """1 PM ET half-days: Jul 3, day after Thanksgiving, Dec 24."""
+    if not is_trading_day(d):
+        return False
+    if d == _nth_weekday(d.year, 11, 3, 4) + dt.timedelta(days=1):
+        return True
+    # Jul 3 / Dec 24 are half-days only when they fall Mon–Thu (on a Friday
+    # they're either the observed holiday or not shortened).
+    return (d.month, d.day) in ((7, 3), (12, 24)) and d.weekday() < 4
+
+
+def session_hours(d: dt.date):
+    """(open, close) as ET Timestamps for date `d`, or None if closed."""
+    if not is_trading_day(d):
+        return None
+    close_t = EARLY_CLOSE if is_early_close(d) else MARKET_CLOSE
+    return (pd.Timestamp.combine(d, MARKET_OPEN).tz_localize(EASTERN),
+            pd.Timestamp.combine(d, close_t).tz_localize(EASTERN))
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +324,27 @@ def generate_signals(
     return out
 
 
+def mark_closed_bars(df: pd.DataFrame, tf_minutes: int,
+                     now: pd.Timestamp | None = None) -> pd.DataFrame:
+    """
+    Flag which bars are finished and clear signals on a still-forming bar.
+
+    The newest bar keeps changing until its minute (or 5/30-minute bucket)
+    ends, so a VWAP cross on it can appear and then vanish. Bars are stamped
+    with their start time; a bar is closed once start + timeframe <= now.
+    The forming bar stays on the chart and price readout — it just can't
+    trigger a signal, banner or alert.
+    """
+    out = df.copy()
+    now = now if now is not None else pd.Timestamp.now(tz=EASTERN)
+    idx = out.index if out.index.tz is not None else out.index.tz_localize(EASTERN)
+    bar_end = idx + pd.Timedelta(minutes=tf_minutes)
+    out["Bar_Closed"] = np.asarray(bar_end <= now)
+    out["Call_Signal"] = out["Call_Signal"] & out["Bar_Closed"]
+    out["Put_Signal"] = out["Put_Signal"] & out["Bar_Closed"]
+    return out
+
+
 def compute_signal_outcomes(
     df: pd.DataFrame, tf_minutes: int = 1
 ) -> pd.DataFrame:
@@ -252,7 +352,8 @@ def compute_signal_outcomes(
     For every historical signal, measure SPY's move at horizons appropriate
     to the chart timeframe (converted from minutes to bars). 'Favorable' =
     underlying moved in the signal's direction. Proxy for signal quality,
-    NOT option P&L (theta decay and IV are excluded).
+    NOT option P&L (theta decay and IV are excluded). Look-aheads stop at
+    each session's close; signals without a full horizon left are skipped.
     """
     horizon_map = {1: (5, 10, 15), 5: (5, 15, 30), 30: (30, 60, 90)}
     horizons_min = horizon_map.get(tf_minutes, (5, 10, 15))
@@ -265,7 +366,11 @@ def compute_signal_outcomes(
             continue
         for h_min in horizons_min:
             h_bars = max(1, h_min // tf_minutes)
-            fwd = (df["Close"].shift(-h_bars) - df["Close"]) * direction
+            # Look ahead within the same session only — a 3:55 signal has no
+            # +15 min outcome today, so it's skipped rather than scored on
+            # tomorrow's open.
+            future = df["Close"].groupby(df.index.date).shift(-h_bars)
+            fwd = (future - df["Close"]) * direction
             moves = fwd[mask].dropna()
             if moves.empty:
                 continue
@@ -536,6 +641,14 @@ def build_chart(df: pd.DataFrame, show_smas: bool, shade_chop: bool,
     return fig
 
 
+def _has_alpaca_keys() -> bool:
+    """True when Alpaca keys are in Streamlit secrets (no secrets file = False)."""
+    try:
+        return "ALPACA_API_KEY" in st.secrets
+    except Exception:
+        return False
+
+
 def main() -> None:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
     st.title("📈 Jawain's Trading Strategy")
@@ -697,16 +810,31 @@ def main() -> None:
     # ---------------------- Pipeline ---------------------------------------
     if data_source.startswith("Alpaca"):
         feed = "iex" if "IEX" in data_source else "sip"
+        alpaca_error = None
         try:
-            raw = fetch_intraday_data_alpaca("SPY", lookback_days, feed=feed,
-                                             cache_bucket=cache_bucket)
-        except TypeError:
-            # Older data_sources.py without the cache_bucket param (e.g. during
-            # a partial redeploy) — fall back to the basic call so the app runs.
-            raw = fetch_intraday_data_alpaca("SPY", lookback_days, feed=feed)
-        if raw.empty and "ALPACA_API_KEY" not in st.secrets:
-            st.warning("Falling back to Yahoo Finance (15-min delayed) until "
-                       "Alpaca keys are added to Streamlit secrets.")
+            try:
+                raw = fetch_intraday_data_alpaca("SPY", lookback_days, feed=feed,
+                                                 cache_bucket=cache_bucket)
+            except TypeError:
+                # Older data_sources.py without the cache_bucket param (e.g.
+                # during a partial redeploy) — fall back to the basic call.
+                raw = fetch_intraday_data_alpaca("SPY", lookback_days, feed=feed)
+        except Exception as exc:  # outage, bad keys, rate limit, network…
+            alpaca_error = exc
+            raw = pd.DataFrame()
+        if raw is None or raw.empty:
+            # Any Alpaca failure drops to Yahoo so the dashboard keeps working
+            # — with a visible warning, since Yahoo is ~15 minutes behind.
+            if alpaca_error is not None:
+                st.warning(f"⚠️ Alpaca feed error ({type(alpaca_error).__name__}: "
+                           f"{str(alpaca_error)[:120]}) — showing Yahoo Finance "
+                           "(15-min delayed) instead. Signals are delayed too.")
+            elif not _has_alpaca_keys():
+                st.warning("Falling back to Yahoo Finance (15-min delayed) until "
+                           "Alpaca keys are added to Streamlit secrets.")
+            else:
+                st.warning("⚠️ Alpaca returned no bars — showing Yahoo Finance "
+                           "(15-min delayed) instead. Signals are delayed too.")
             raw = fetch_intraday_data("SPY", lookback_days)
     else:
         raw = fetch_intraday_data("SPY", lookback_days)
@@ -754,9 +882,13 @@ def main() -> None:
         use_volume_filter,
         vol_mult,
     )
+    # Signals, banner and alerts run on closed bars only.
+    df = mark_closed_bars(df, tf_minutes)
 
     # ---------------------- KPI row ----------------------------------------
-    last = df.iloc[-1]
+    last = df.iloc[-1]                      # newest bar (may still be forming)
+    closed = df[df["Bar_Closed"]]
+    sig_bar = closed.iloc[-1] if not closed.empty else None  # latest closed bar
     session_df = df[df.index.date == df.index[-1].date()]
     session_open = session_df["Open"].iloc[0]
     chg = last["Close"] - session_open
@@ -792,11 +924,17 @@ def main() -> None:
             levels.update(pd_lvls)
         rvol = relative_volume(df)
 
+        # Theta clock — respects weekends, NYSE holidays and 1 PM half-days
         now_et = pd.Timestamp.now(tz=EASTERN)
-        close_dt = now_et.replace(hour=16, minute=0, second=0, microsecond=0)
-        mins_left = int((close_dt - now_et).total_seconds() // 60)
-        clock = (f"{mins_left // 60}h {mins_left % 60}m"
-                 if 0 < mins_left <= 390 else "Closed")
+        hours = session_hours(now_et.date())
+        if hours and hours[0] <= now_et < hours[1]:
+            mins_left = int((hours[1] - now_et).total_seconds() // 60)
+            clock = f"{mins_left // 60}h {mins_left % 60}m"
+            if is_early_close(now_et.date()):
+                clock += " (1 PM close)"
+        else:
+            mins_left = None
+            clock = "Closed"
 
         if not compact:
             k1, k2, k3, k4 = st.columns(4)
@@ -821,31 +959,31 @@ def main() -> None:
             bits.append(f"close in {clock}")
             st.caption(" · ".join(bits))
 
-        if 0 < mins_left <= 60:
+        if mins_left is not None and mins_left <= 60:
             st.info("🕒 **Final hour** — 0DTE theta decay is steepest now; "
                     "long premium needs the move to happen immediately.")
 
-    # Current-bar bias banner
-    if last["Call_Signal"]:
-        st.success("🟢 **IDEAL CALL scenario on the latest bar** — VWAP breakout with rising RSI.")
-    elif last["Put_Signal"]:
-        st.error("🔴 **IDEAL PUT scenario on the latest bar** — VWAP breakdown with falling RSI.")
+    # Latest-closed-bar bias banner
+    if sig_bar is not None and sig_bar["Call_Signal"]:
+        st.success("🟢 **IDEAL CALL scenario on the latest closed bar** — VWAP breakout with rising RSI.")
+    elif sig_bar is not None and sig_bar["Put_Signal"]:
+        st.error("🔴 **IDEAL PUT scenario on the latest closed bar** — VWAP breakdown with falling RSI.")
     elif last.get("In_Chop_Zone", False):
         st.info("⏸️ Inside the midday chop zone — signals suppressed until 1:30 PM ET.")
 
     # ---------------------- In-app alerts (toast + sound) ------------------
-    if enable_alerts:
-        sig_type = ("CALL" if last["Call_Signal"]
-                    else "PUT" if last["Put_Signal"] else None)
+    if enable_alerts and sig_bar is not None:
+        sig_type = ("CALL" if sig_bar["Call_Signal"]
+                    else "PUT" if sig_bar["Put_Signal"] else None)
         if sig_type:
-            # Dedupe: one alert per signal bar, not one per 30s rerun
-            alert_key = f"{sig_type}-{df.index[-1].isoformat()}"
+            # Dedupe: one alert per closed signal bar, not one per rerun
+            alert_key = f"{sig_type}-{sig_bar.name.isoformat()}"
             if st.session_state.get("last_alert_key") != alert_key:
                 st.session_state["last_alert_key"] = alert_key
                 icon = "🟢" if sig_type == "CALL" else "🔴"
                 st.toast(
-                    f"{icon} {sig_type} signal — SPY \\${last['Close']:.2f} "
-                    f"vs VWAP \\${last['VWAP']:.2f} · RSI {last['RSI']:.0f}",
+                    f"{icon} {sig_type} signal — SPY \\${sig_bar['Close']:.2f} "
+                    f"vs VWAP \\${sig_bar['VWAP']:.2f} · RSI {sig_bar['RSI']:.0f}",
                     icon="🚨",
                 )
                 if alert_sound:
@@ -865,7 +1003,7 @@ def main() -> None:
 
     # Scheduled-event caution: technical signals near macro releases are unreliable
     now_et = pd.Timestamp.now(tz=EASTERN)
-    if now_et.weekday() < 5:
+    if is_trading_day(now_et.date()):
         for event_t in (dt.time(8, 30), dt.time(10, 0), dt.time(14, 0)):
             event_dt = now_et.replace(hour=event_t.hour, minute=event_t.minute,
                                       second=0, microsecond=0)
@@ -881,7 +1019,7 @@ def main() -> None:
     # ---------------------- ATM 0DTE contract quotes -----------------------
     if show_atm:
         now_et = pd.Timestamp.now(tz=EASTERN)
-        if now_et.weekday() >= 5:
+        if not is_trading_day(now_et.date()):
             st.caption("💤 ATM 0DTE quotes: contracts expiring today only "
                        "exist on trading days.")
         else:
@@ -948,8 +1086,9 @@ def main() -> None:
     with tab_live:
         st.caption(
             "Streaming tick-by-tick chart embedded from TradingView — "
-            "real-time movement between the signal engine's 30-second "
-            "updates. Signals, levels, and outcomes live on the 📊 Chart tab."
+            "real-time movement between the signal engine's auto-refresh "
+            "updates (interval set in the sidebar). Signals, levels, and "
+            "outcomes live on the 📊 Chart tab."
         )
         tv_height = 520 if compact else (660 if chart_height == 620 else 740)
         tv_config = f"""
@@ -991,7 +1130,7 @@ def main() -> None:
             "and IV changes are excluded). Use it to tune the sliders with "
             "evidence."
         )
-        outcomes = compute_signal_outcomes(df, tf_minutes)
+        outcomes = compute_signal_outcomes(df[df["Bar_Closed"]], tf_minutes)
         if outcomes.empty:
             st.write("No completed signals to evaluate yet. Raise the lookback "
                      "slider to include prior sessions for a bigger sample.")
@@ -1061,8 +1200,9 @@ def main() -> None:
                 "A signal is **not** an instruction to trade. It means "
                 "*conditions that often precede a directional move are "
                 "present*. Entry, position size, target, and stop are your "
-                "decisions. The app also never sends push alerts — it updates "
-                "while open on your screen.\n\n"
+                "decisions. Alerts are in-app only: a pop-up and beep when a "
+                "new signal bar closes, while the app is open on your screen. "
+                "It can't notify a closed phone.\n\n"
                 "⚠️ Educational tool. Most 0DTE option buyers lose money; "
                 "nothing here changes that math by itself."
             )
@@ -1090,21 +1230,23 @@ def main() -> None:
                 "- **Relative volume** — today's volume vs. normal for this "
                 "time of day. *Hot (>1.1×) supports trends; cold (<0.9×) "
                 "favors chop.*\n"
-                "- **Time to close** — the theta clock. The final hour gets "
-                "its own warning banner."
+                "- **Time to close** — the theta clock. Knows weekends, market "
+                "holidays and 1 PM half-days. The final hour gets its own "
+                "warning banner."
             )
 
         with st.expander("🚨 Banners — the app talking to you"):
             st.markdown(
-                "- 🟢 / 🔴 **Signal banner** — the newest bar completed a "
-                "call/put checklist. Look at the chart before acting.\n"
+                "- 🟢 / 🔴 **Signal banner** — the newest *closed* bar "
+                "completed a call/put checklist (the still-forming bar never "
+                "triggers). Look at the chart before acting.\n"
                 "- ⚠️ **Event window** — you're within 15 min of a common "
                 "release slot (8:30 / 10:00 / 2:00 ET). Check the economic "
                 "calendar; signals near releases are coin flips.\n"
                 "- 🕒 **Final hour** — theta decay is steepest; long premium "
-                "needs the move *now*.\n"
+                "needs the move *now*. On 1 PM half-days it starts at noon.\n"
                 "- ⏸️ **Chop zone** — it's 11:30–1:30 ET and signals are "
-                "suppressed by design.\\n"
+                "suppressed by design.\n"
                 "- 🚨 **Alerts** — a pop-up (and a beep: high tone = call, "
                 "low = put) fires once per new signal bar while the app "
                 "is open. Toggle both in the sidebar."
@@ -1145,7 +1287,8 @@ def main() -> None:
         with st.expander("🎯 Outcomes tab — your scorecard"):
             st.markdown(
                 "For every past signal, the app checks SPY a fixed time "
-                "later:\n"
+                "later, within the same session (a signal too close to the "
+                "bell to reach a horizon is left out of that row):\n"
                 "- **Horizon** — how long after the signal we look.\n"
                 "- **Favorable %** — how often price moved the signal's way. "
                 "50% = coin flip; below 50% = the rules are misfiring.\n"
